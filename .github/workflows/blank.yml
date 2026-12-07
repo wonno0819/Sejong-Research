@@ -1,0 +1,333 @@
+function simulate_microdisplay_rgb_haze_with_process()
+    % =========================================================================
+    % 1. 측정 데이터, 물성치 및 왜곡 파라미터 설정 (단위 픽셀 피치 = 5.0 um)
+    % =========================================================================
+    % 채널 순서: [Red, Green, Blue]
+    haze_LDL  = [96.2912, 96.8331, 97.2846];          
+    trans_LDL = [81.8928, 80.1785, 77.5572];         
+    haze_ZnO  = [13.6562, 33.2945, 46.6008];          
+    trans_ZnO = [89.8669, 83.4951, 78.2001];         
+
+    % 물질 굴절률 설정 (Zhang et al., 2020 기반 가시광 [R, G, B] 분산 반영)
+    n_PVC  = [1.539, 1.545, 1.551];  % 매트릭스: Cast PVC 굴절률 [R, G, B]
+    n_PMMA = [1.483, 1.487, 1.491];  % 분산 비즈: PMMA 굴절률 [R, G, B]
+
+    % [왜곡 강도 및 밀도 조절 파라미터]
+    distortion_scale = 1.0;          % 굴절 왜곡 배율 (1.0 = 순수 물리 이론치, >1.0 = 왜곡 강화)
+    max_ray_angle_deg = 35;          % 비즈 가장자리 최대 굴절각 상한 [deg]
+    target_vol_fraction = 0.60;      % 3D 비즈 목표 부피 분율 (30%)
+
+    % 필름 전체 두께 및 Z축 다층 슬라이스 설정
+    film_thickness_um = 100;         % 전체 필름 두께: 100 um
+    num_slices = 10;                 % Z축 분할 층수 (층당 두께 dz = 10 um)
+    dz_um = film_thickness_um / num_slices;
+
+    % 1 um당 그리드 픽셀 수
+    px_per_um = 100; 
+
+    % 디스플레이 배열 크기 (6 x 6 단위 픽셀 배열)
+    num_cols = 6; 
+    num_rows = 6; 
+    
+    % [단위 픽셀 피치 5.0 um x 5.0 um 설계 파라미터 (단위: um)]
+    sub_w_um = 1.1;       % 서브픽셀 폭: 1.1 um
+    sub_h_um = 3.5;       % 서브픽셀 높이: 3.5 um
+    gap_sub_x_um = 0.5;   % 서브픽셀 간 수평 간격: 0.5 um (서브픽셀 피치 = 1.6 um)
+    gap_pixel_x_um = 0.7; % 단위 픽셀 간 수평 간격: 0.7 um (RGB 번들 폭 4.3 + 0.7 = 5.0 um 피치)
+    gap_y_um = 1.5;       % 단위 픽셀 간 수직 간격: 1.5 um (높이 3.5 + 1.5 = 5.0 um 피치)
+    
+    % 그리드 인덱스(정수)로 변환
+    sub_w = round(sub_w_um * px_per_um);
+    sub_h = round(sub_h_um * px_per_um);
+    gap_sub_x = round(gap_sub_x_um * px_per_um);
+    gap_pixel_x = round(gap_pixel_x_um * px_per_um);
+    gap_y = round(gap_y_um * px_per_um);
+    
+    start_x = round(1.5 * px_per_um); 
+    start_y = round(1.5 * px_per_um); 
+    
+    % 하나의 픽셀(RGB 번들) 총 너비 (4.3 um)
+    bundle_w = (sub_w * 3) + (gap_sub_x * 2); 
+    
+    % 전체 시야각(FOV) 크기 계산
+    fov_w = start_x * 2 + num_cols * bundle_w + max(0, num_cols - 1) * gap_pixel_x;
+    fov_h = start_y * 2 + num_rows * sub_h + max(0, num_rows - 1) * gap_y;
+    
+    base_img = zeros(fov_h, fov_w, 3);
+    
+    for row = 1:num_rows
+        y = start_y + (row - 1) * (sub_h + gap_y);
+        for col = 1:num_cols
+            x = start_x + (col - 1) * (bundle_w + gap_pixel_x);
+            
+            % Red Channel
+            base_img(y:y+sub_h-1, x:x+sub_w-1, 1) = 1;
+            % Green Channel
+            base_img(y:y+sub_h-1, x+sub_w+gap_sub_x : x+sub_w*2+gap_sub_x-1, 2) = 1;
+            % Blue Channel
+            base_img(y:y+sub_h-1, x+sub_w*2+gap_sub_x*2 : x+sub_w*3+gap_sub_x*2-1, 3) = 1;
+        end
+    end
+
+    % =========================================================================
+    % 2. 3D 비즈 생성 (100 um 두께 내 3D 비중첩 무작위 분산 배치, 직경 5~12 um)
+    % =========================================================================
+    rng(42); 
+    
+    fov_w_um = fov_w / px_per_um;
+    fov_h_um = fov_h / px_per_um;
+    
+    total_vol_um3 = fov_w_um * fov_h_um * film_thickness_um;
+    avg_bead_vol_um3 = (4/3) * pi * (4.25)^3; % 평균 반경 4.25 um 기준 구 체적
+    target_num_beads = round((total_vol_um3 * target_vol_fraction) / avg_bead_vol_um3);
+    
+    beads_x_um = [];
+    beads_y_um = [];
+    beads_z_um = [];
+    beads_r_um = [];
+    
+    max_attempts = 1000;
+    for i = 1:target_num_beads
+        r_cand = 2.5 + rand() * 3.5; % 반경 2.5~6.0 um (직경 5~12 um)
+        for attempt = 1:max_attempts
+            x_cand = -r_cand*0.5 + rand() * (fov_w_um + r_cand);
+            y_cand = -r_cand*0.5 + rand() * (fov_h_um + r_cand);
+            z_cand = r_cand + rand() * (film_thickness_um - 2 * r_cand);
+            
+            if isempty(beads_r_um)
+                overlap = false;
+            else
+                dist_3d = sqrt((beads_x_um - x_cand).^2 + ...
+                               (beads_y_um - y_cand).^2 + ...
+                               (beads_z_um - z_cand).^2);
+                overlap = any(dist_3d < (beads_r_um + r_cand));
+            end
+            
+            if ~overlap
+                beads_x_um(end+1) = x_cand; %#ok<AGROW>
+                beads_y_um(end+1) = y_cand; %#ok<AGROW>
+                beads_z_um(end+1) = z_cand; %#ok<AGROW>
+                beads_r_um(end+1) = r_cand; %#ok<AGROW>
+                break;
+            end
+        end
+    end
+    
+    % 각 Z-슬라이스(10개 층)별 구형 비즈 두께 프로파일 T_k(x, y) 및 기울기 계산
+    Gx_slices = zeros(fov_h, fov_w, num_slices);
+    Gy_slices = zeros(fov_h, fov_w, num_slices);
+    proj_thickness_grid = zeros(fov_h, fov_w); 
+    
+    for k = 1:num_slices
+        z_low = (k - 1) * dz_um;
+        z_high = k * dz_um;
+        idx_in_slice = find(beads_z_um >= z_low & beads_z_um < z_high);
+        
+        T_slice = zeros(fov_h, fov_w);
+        for b = idx_in_slice
+            bx = beads_x_um(b) * px_per_um;
+            by = beads_y_um(b) * px_per_um;
+            br = beads_r_um(b) * px_per_um;
+            
+            x_min = max(1, floor(bx - br));
+            x_max = min(fov_w, ceil(bx + br));
+            y_min = max(1, floor(by - br));
+            y_max = min(fov_h, ceil(by + br));
+            
+            if x_min > x_max || y_min > y_max, continue; end
+            
+            [lx, ly] = meshgrid(x_min:x_max, y_min:y_max);
+            dist_sq = (lx - bx).^2 + (ly - by).^2;
+            mask = dist_sq <= br^2;
+            
+            local_T = zeros(size(dist_sq));
+            local_T(mask) = 2 * sqrt(br^2 - dist_sq(mask)); 
+            T_slice(y_min:y_max, x_min:x_max) = T_slice(y_min:y_max, x_min:x_max) + local_T;
+        end
+        
+        proj_thickness_grid = proj_thickness_grid + T_slice;
+        
+        % 물리 스케일(0.08 um) 기준 경계 스무딩 후 무차원 기울기 계산
+        T_smooth = imgaussfilt(T_slice, 0.08 * px_per_um);
+        [Gx_slices(:,:,k), Gy_slices(:,:,k)] = gradient(T_smooth);
+    end
+
+    % =========================================================================
+    % 3. Z축 다층 순차 굴절 광선 추적 (Multi-Slice Sequential Ray Propagation)
+    % =========================================================================
+    [X, Y] = meshgrid(1:fov_w, 1:fov_h);
+    img_LDL_warp_only = zeros(fov_h, fov_w, 3);
+    img_LDL = zeros(fov_h, fov_w, 3);
+    img_ZnO = zeros(fov_h, fov_w, 3);
+    
+    brightness_gain = 3.2; 
+    max_ray_angle = deg2rad(max_ray_angle_deg);
+
+    for c = 1:3
+        refractive_factor = distortion_scale * (n_PMMA(c) - n_PVC(c)) / n_PVC(c);
+        
+        curr_x = X;
+        curr_y = Y;
+        theta_x = zeros(fov_h, fov_w);
+        theta_y = zeros(fov_h, fov_w);
+        
+        for k = num_slices:-1:1
+            sample_x = min(max(curr_x, 1), fov_w);
+            sample_y = min(max(curr_y, 1), fov_h);
+            
+            gx_loc = interp2(X, Y, Gx_slices(:,:,k), sample_x, sample_y, 'linear', 0);
+            gy_loc = interp2(X, Y, Gy_slices(:,:,k), sample_x, sample_y, 'linear', 0);
+            
+            d_theta_x = refractive_factor * gx_loc;
+            d_theta_y = refractive_factor * gy_loc;
+            
+            theta_x = min(max(theta_x - d_theta_x, -max_ray_angle), max_ray_angle);
+            theta_y = min(max(theta_y - d_theta_y, -max_ray_angle), max_ray_angle);
+            
+            if k > 1
+                step_z_um = dz_um;
+            else
+                step_z_um = dz_um * 0.5;
+            end
+            
+            curr_x = curr_x - theta_x * (step_z_um * px_per_um);
+            curr_y = curr_y - theta_y * (step_z_um * px_per_um);
+        end
+        
+        map_x = mod(curr_x - 1, fov_w) + 1;
+        map_y = mod(curr_y - 1, fov_h) + 1;
+        
+        warped_channel = interp2(X, Y, base_img(:,:,c), map_x, map_y, 'linear', 0);
+        img_LDL_warp_only(:,:,c) = warped_channel; 
+        
+        sigma_LDL_um = 0.35 + (haze_LDL(c) / 100) * 0.75;
+        sigma_LDL = sigma_LDL_um * px_per_um;
+        img_LDL(:,:,c) = imgaussfilt(warped_channel, sigma_LDL) * (trans_LDL(c) / 100) * brightness_gain; 
+        
+        sigma_ZnO_um = 0.35 + (haze_ZnO(c) / 100) * 0.75;
+        sigma_ZnO = sigma_ZnO_um * px_per_um;
+        img_ZnO(:,:,c) = imgaussfilt(base_img(:,:,c), sigma_ZnO) * (trans_ZnO(c) / 100) * brightness_gain; 
+    end
+    
+    img_LDL_warp_only = min(img_LDL_warp_only, 1);
+    img_LDL = min(img_LDL, 1);
+    img_ZnO = min(img_ZnO, 1);
+
+    % =========================================================================
+    % 4. 각 그래프 개별 저장
+    % =========================================================================
+    
+    % [1] Z축 전체 비즈 투영 오버레이 (Top View - 비즈 가시성 및 윤곽선 강화)
+    alpha_min = 0.35;            % 비즈 영역 최소 불투명도 (검은 배경 위 시인성 확보)
+    alpha_max = 0.7;            % 비즈 중첩 영역 최대 불투명도
+    overlay_gamma = 1;        % 감마 보정 (<1.0: 단층 비즈도 밝고 선명하게 표시)
+    show_bead_outlines = true;   % 투영된 개별 비즈의 원형 경계선 표시 여부
+    outline_alpha = 0.4;        % 원형 경계선 투명도
+
+    nonzero_vals = sort(proj_thickness_grid(proj_thickness_grid > 0));
+    if ~isempty(nonzero_vals)
+        ref_max = nonzero_vals(max(1, round(0.92 * numel(nonzero_vals))));
+    else
+        ref_max = 1;
+    end
+    norm_proj = min(proj_thickness_grid / ref_max, 1) .^ overlay_gamma;
+
+    alpha_map = zeros(size(norm_proj));
+    mask_bead = proj_thickness_grid > 0;
+    alpha_map(mask_bead) = alpha_min + (alpha_max - alpha_min) * norm_proj(mask_bead);
+
+    fig1 = figure('Color', 'w', 'Name', '1_PMMA_Beads_TopView');
+    imshow(base_img); hold on;
+    overlay = imagesc(norm_proj); 
+    colormap(gca, 'gray');
+    caxis([-0.35, 1.0]); % 어두운 영역도 밝은 은회색으로 매핑하여 검은 배경과 대비 확보
+    set(overlay, 'AlphaData', alpha_map); 
+
+    if show_bead_outlines
+        ang = linspace(0, 2*pi, 80);
+        for b = 1:length(beads_r_um)
+            cx = beads_x_um(b) * px_per_um + beads_r_um(b) * px_per_um * cos(ang);
+            cy = beads_y_um(b) * px_per_um + beads_r_um(b) * px_per_um * sin(ang);
+            plot(cx, cy, 'Color', [1, 1, 1, outline_alpha], 'LineWidth', 0.7);
+        end
+    end
+
+    xlim([0.5, fov_w + 0.5]);
+    ylim([0.5, fov_h + 0.5]);
+    title(sprintf('Projected Multi-Layer PMMA Beads (N=%d, 100 \\mum)', length(beads_r_um)), ...
+          'FontSize', 10, 'FontWeight', 'bold');
+    axis image; axis off;
+    exportgraphics(fig1, '1_PMMA_Beads_TopView.png', 'Resolution', 300);
+
+    % [2] 100 um 두께 내 3D 구형 비즈 분포 시각화 (불투명 + 입체 음영 + 1:1:1 스케일)
+    fig2 = figure('Color', 'w', 'Position', [100, 60, 540, 920], 'Name', '2_3D_Bead_Distribution');
+    ax2 = axes('Parent', fig2, 'Position', [0.16, 0.08, 0.60, 0.83]);
+    hold(ax2, 'on');
+    
+    box_verts = [0 0 0; fov_w_um 0 0; fov_w_um fov_h_um 0; 0 fov_h_um 0; ...
+                 0 0 film_thickness_um; fov_w_um 0 film_thickness_um; ...
+                 fov_w_um fov_h_um film_thickness_um; 0 fov_h_um film_thickness_um];
+    box_faces = [1 2 3 4; 5 6 7 8; 1 2 6 5; 2 3 7 6; 3 4 8 7; 4 1 5 8];
+    patch(ax2, 'Vertices', box_verts, 'Faces', box_faces, ...
+          'FaceColor', 'none', ...
+          'EdgeColor', [0.15, 0.40, 0.38], 'LineWidth', 1.3);
+    
+    [sx, sy, sz] = sphere(24);
+    for b = 1:length(beads_r_um)
+        surf(ax2, sx * beads_r_um(b) + beads_x_um(b), ...
+                  sy * beads_r_um(b) + beads_y_um(b), ...
+                  sz * beads_r_um(b) + beads_z_um(b), ...
+                  'FaceAlpha', 1.0, ...
+                  'EdgeColor', [0.1 0.1 0.1], 'EdgeAlpha', 0.15, ...
+                  'AmbientStrength', 0.22, 'DiffuseStrength', 0.85, ...
+                  'SpecularStrength', 0.30, 'SpecularExponent', 15);
+    end
+    
+    colormap(ax2, 'parula');
+    caxis(ax2, [0 film_thickness_um]);
+    cb = colorbar(ax2);
+    ylabel(cb, 'Z Position (\mum)', 'FontSize', 10, 'FontWeight', 'bold');
+    
+    daspect(ax2, [1 1 1]); 
+    xlim(ax2, [0 fov_w_um]); ylim(ax2, [0 fov_h_um]); zlim(ax2, [0 film_thickness_um]);
+    
+    view(ax2, 38, 18);
+    camlight(ax2, 'headlight');
+    light(ax2, 'Position', [-fov_w_um*2, -fov_h_um*2, film_thickness_um*1.4], 'Color', [0.85 0.85 0.85]);
+    lighting(ax2, 'gouraud');
+    grid(ax2, 'on'); box(ax2, 'on');
+    
+    xlabel(ax2, 'X (\mum)', 'FontSize', 10, 'FontWeight', 'bold');
+    ylabel(ax2, 'Y (\mum)', 'FontSize', 10, 'FontWeight', 'bold');
+    zlabel(ax2, 'Z (\mum)', 'FontSize', 10, 'FontWeight', 'bold');
+    title(ax2, sprintf('3D PMMA Beads in PVC Matrix (VF \\approx %.0f%%)', ...
+          sum((4/3)*pi*beads_r_um.^3)/total_vol_um3*100), 'FontSize', 11, 'FontWeight', 'bold');
+    exportgraphics(fig2, '2_3D_Bumpy_Surface.png', 'Resolution', 300);
+
+    % [3] 기본 마이크로 디스플레이 (Bare)
+    fig3 = figure('Color', 'w', 'Name', '3_Bare_Micro_Display');
+    imshow(base_img);
+    title('Bare Microdisplay (5 \mum Pixel Pitch)', 'FontSize', 10, 'FontWeight', 'bold');
+    exportgraphics(fig3, '3_Bare_Micro_Display.png', 'Resolution', 300);
+
+    % [4] LDL90DF (오직 Z축 다층 물리적 굴절 왜곡만)
+    fig4 = figure('Color', 'w', 'Name', '4_LDL90DF_Warping_Only');
+    imshow(img_LDL_warp_only);
+    title(sprintf('LDL90DF Warping Only (Scale = %.1f)', distortion_scale), 'FontSize', 10, 'FontWeight', 'bold');
+    exportgraphics(fig4, '4_LDL90DF_Warping_Only.png', 'Resolution', 300);
+
+    % [5] LDL90DF (최종: Z축 다층 왜곡 + Haze + 투과율)
+    fig5 = figure('Color', 'w', 'Name', '5_LDL90DF_Final');
+    imshow(img_LDL);
+    title('LDL90DF (Final)', 'FontSize', 10, 'FontWeight', 'bold');
+    exportgraphics(fig5, '5_LDL90DF_Final.png', 'Resolution', 300);
+
+    % [6] ZnO 양면 필름 (형태 왜곡 없음, 균일 확산)
+    fig6 = figure('Color', 'w', 'Name', '6_ZnO_Film');
+    imshow(img_ZnO);
+    title('Double-sided ZnO Film', 'FontSize', 10, 'FontWeight', 'bold');
+    exportgraphics(fig6, '6_ZnO_Film.png', 'Resolution', 300);
+    
+    fprintf('✨ 완료 (distortion_scale: %.2f, 배치 비즈 수: %d개, 실제 부피분율: %.1f%%)\n', ...
+            distortion_scale, length(beads_r_um), sum((4/3)*pi*beads_r_um.^3)/total_vol_um3*100);
+end
